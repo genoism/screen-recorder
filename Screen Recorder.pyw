@@ -5,6 +5,7 @@ pieces are joined without re-encoding, so pausing costs no quality. Sound is
 captured alongside through Windows itself and lined up with the video by clock.
 """
 import ctypes
+import hashlib
 import json
 import os
 import queue
@@ -15,13 +16,16 @@ import sys
 import threading
 import time
 import tkinter as tk
+import urllib.request
 import uuid
+import webbrowser
+import zipfile
 from ctypes import wintypes
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "Screen Recorder"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ICON = Path(__file__).resolve().with_name("icon.ico")
 if getattr(sys, "frozen", False):  # running as the .exe
     PROGRAM_FOLDER = Path(sys.executable).parent
@@ -29,6 +33,12 @@ if getattr(sys, "frozen", False):  # running as the .exe
 else:
     PROGRAM_FOLDER = Path(__file__).resolve().parent
     SETTINGS_FILE = PROGRAM_FOLDER / "settings.json"
+DATA_FOLDER = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME
+# The official Windows build, pinned so that nothing else is ever run.
+FFMPEG_URL = ("https://github.com/GyanD/codexffmpeg/releases/download/9.1/"
+              "ffmpeg-9.1-essentials_build.zip")
+FFMPEG_SHA256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+FFMPEG_SIZE = 119_467_219
 DEFAULT_FOLDER = Path.home() / "Videos" / "Screen Recordings"
 HIGH, LOSSLESS = "High (plays anywhere)", "Lossless (large files)"
 FRAME_RATES = ("30", "60", "144")
@@ -440,8 +450,47 @@ def ffmpeg_can(ffmpeg, *arguments):
 
 
 def find_ffmpeg():
-    beside = PROGRAM_FOLDER / "ffmpeg.exe"
-    return str(beside) if beside.exists() else shutil.which("ffmpeg")
+    """Next to the app, then installed on the PC, then downloaded by us."""
+    beside, downloaded = PROGRAM_FOLDER / "ffmpeg.exe", DATA_FOLDER / "ffmpeg.exe"
+    if beside.exists():
+        return str(beside)
+    return shutil.which("ffmpeg") or (str(downloaded) if downloaded.exists() else None)
+
+
+class Cancelled(Exception):
+    pass
+
+
+def download_ffmpeg(report, cancelled):
+    """Download, verify and unpack ffmpeg.exe. Leaves nothing behind on failure."""
+    DATA_FOLDER.mkdir(parents=True, exist_ok=True)
+    archive, unpacked = DATA_FOLDER / "ffmpeg.zip.part", DATA_FOLDER / "ffmpeg.exe.part"
+    try:
+        digest, received = hashlib.sha256(), 0
+        request = urllib.request.Request(FFMPEG_URL, headers={"User-Agent": "screen-recorder"})
+        with urllib.request.urlopen(request, timeout=30) as response, \
+                open(archive, "wb") as file:
+            while chunk := response.read(1 << 18):
+                if cancelled.is_set():
+                    raise Cancelled
+                file.write(chunk)
+                digest.update(chunk)
+                received += len(chunk)
+                report("downloading", received)
+        if digest.hexdigest() != FFMPEG_SHA256:
+            raise RuntimeError("The download was incomplete or damaged.")
+        report("unpacking", received)
+        with zipfile.ZipFile(archive) as bundle:
+            name = next(n for n in bundle.namelist() if n.endswith("/bin/ffmpeg.exe"))
+            with bundle.open(name) as source, open(unpacked, "wb") as target:
+                while chunk := source.read(1 << 20):
+                    if cancelled.is_set():
+                        raise Cancelled
+                    target.write(chunk)
+        os.replace(unpacked, DATA_FOLDER / "ffmpeg.exe")
+    finally:
+        archive.unlink(missing_ok=True)
+        unpacked.unlink(missing_ok=True)
 
 
 FIRST_FRAME = r"(\d{16})\.\d+$"  # microseconds, as logged by capture_command
@@ -655,6 +704,106 @@ class AreaBorder:
     def close(self):
         for side in self.sides:
             side.destroy()
+
+
+# ----------------------------------------------------------------- First-run setup
+
+class Setup:
+    """Shown when ffmpeg is missing: one button that downloads it."""
+
+    INTRO = ("Screen Recorder uses ffmpeg, a free video tool, to make your videos. "
+             "It isn't on this PC yet.")
+
+    def __init__(self, root, on_ready):
+        self.root, self.on_ready = root, on_ready
+        self.events = queue.Queue()
+        self.cancelled = threading.Event()
+        self.worker = None
+        root.title(APP_NAME)
+        root.resizable(False, False)
+        style = ttk.Style(root)
+        style.configure(".", font=("Segoe UI", 10))
+        style.configure("Title.TLabel", font=("Segoe UI Semibold", 17))
+        style.configure("Big.TButton", padding=(14, 8))
+        self.box = ttk.Frame(root, padding=28)
+        self.box.grid()
+        ttk.Label(self.box, text="One quick download", style="Title.TLabel").grid(sticky="w")
+        self.text = ttk.Label(self.box, text=self.INTRO, wraplength=420)
+        self.text.grid(sticky="w", pady=(8, 20))
+        self.bar = ttk.Progressbar(self.box, length=420, maximum=FFMPEG_SIZE)
+        self.bar.grid(sticky="ew")
+        self.detail = ttk.Label(self.box, foreground="#666666")
+        self.detail.grid(sticky="w", pady=(6, 0))
+        buttons = ttk.Frame(self.box)
+        buttons.grid(sticky="ew", pady=(20, 0))
+        self.button = ttk.Button(buttons, style="Big.TButton", command=self.press)
+        self.button.pack(side="right")
+        about = ttk.Label(buttons, text="What is ffmpeg?", foreground="#0a64c2",
+                          cursor="hand2")
+        about.bind("<Button-1>", lambda _e: webbrowser.open("https://ffmpeg.org/about.html"))
+        about.pack(side="left")
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self._offer()
+        self._tick()
+
+    def _offer(self, text=INTRO, button="Download ffmpeg"):
+        self.worker = None
+        self.text.configure(text=text)
+        self.bar.configure(value=0)
+        self.detail.configure(text=f"{FFMPEG_SIZE / 1e6:.0f} MB, from the official "
+                                   "Windows build. Only needed once.")
+        self.button.configure(text=button, state="normal")
+
+    def press(self):
+        if self.worker:
+            self.cancelled.set()
+            self.button.configure(state="disabled")
+            return
+        self.cancelled.clear()
+        self.text.configure(text="Downloading ffmpeg. The recorder opens by itself when "
+                                 "it's done.")
+        self.detail.configure(text="Connecting…")
+        self.button.configure(text="Cancel")
+        self.worker = threading.Thread(target=self._work, daemon=True)
+        self.worker.start()
+
+    def _work(self):
+        try:
+            download_ffmpeg(lambda *news: self.events.put(news), self.cancelled)
+            self.events.put(("done", None))
+        except Cancelled:
+            self.events.put(("cancelled", None))
+        except Exception as error:  # whatever went wrong, offer another try
+            self.events.put(("failed", getattr(error, "reason", None) or error))
+
+    def _tick(self):
+        kind = value = None
+        while not self.events.empty():
+            kind, value = self.events.get()
+        if kind == "downloading":
+            self.bar.configure(value=value)
+            self.detail.configure(text=f"{value / 1e6:.0f} of {FFMPEG_SIZE / 1e6:.0f} MB")
+        elif kind == "unpacking":
+            self.bar.configure(value=FFMPEG_SIZE)
+            self.detail.configure(text="Unpacking…")
+        elif kind == "cancelled":
+            self._offer()
+        elif kind == "failed":
+            self._offer("The download didn't finish. Check your internet connection and "
+                        "try again.", "Try again")
+            self.detail.configure(text=str(value)[:90])
+        elif kind == "done":
+            self.box.destroy()
+            self.on_ready()
+            return
+        self.root.after(50, self._tick)
+
+    def close(self):
+        self.cancelled.set()
+        self.root.withdraw()
+        if self.worker:
+            self.worker.join(5)  # lets it delete the partial download
+        self.root.destroy()
 
 
 # ------------------------------------------------------------------ Main window
@@ -1150,15 +1299,10 @@ def main():
     root = tk.Tk()
     if ICON.exists():
         root.iconbitmap(default=str(ICON))
-    ffmpeg = find_ffmpeg()
-    if not ffmpeg:
-        root.withdraw()
-        messagebox.showerror(
-            APP_NAME, "Screen Recorder needs ffmpeg, which wasn't found.\n\n"
-            "To install it, open Terminal and run:\nwinget install Gyan.FFmpeg\n\n"
-            "Or put ffmpeg.exe in the same folder as this app. Then open it again.")
-        return
-    App(root, ffmpeg)
+    if find_ffmpeg():
+        App(root, find_ffmpeg())
+    else:
+        Setup(root, lambda: App(root, find_ffmpeg()))
     root.mainloop()
 
 

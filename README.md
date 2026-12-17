@@ -15,14 +15,10 @@ A small, free screen recorder for Windows, built around [ffmpeg](https://ffmpeg.
 
 ## Install
 
-1. Install ffmpeg. In Terminal, run:
+1. Download `ScreenRecorder.exe` from the [latest release](https://github.com/genoism/screen-recorder/releases/latest) and open it.
+2. If ffmpeg isn't on your PC, the app offers to download it for you. This happens once, and takes one click.
 
-   ```
-   winget install Gyan.FFmpeg
-   ```
-
-   Or put `ffmpeg.exe` in the same folder as the app.
-2. Download `ScreenRecorder.exe` from the [latest release](https://github.com/genoism/screen-recorder/releases/latest) and open it.
+The download is the official [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) build of ffmpeg 9.1 (119 MB), checked against a fixed checksum. An ffmpeg you already have, or an `ffmpeg.exe` next to the app, is used instead when there is one.
 
 The app isn't code-signed, so Windows may show a SmartScreen warning the first time. If you'd rather not run the exe, run the source instead.
 
